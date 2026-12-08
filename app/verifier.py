@@ -15,7 +15,7 @@ Prinsip Anti-Tautologi (Kambhampati LLM-Modulo Critics):
   agar E[W_strata] benar-benar diisolasi dari prompt MAUPUN verifikator.
 """
 
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, cast
 
 from app.schemas import DEFAULT_SHIFT_WAIT_HOURS
 from app.state import AgentOperationalState
@@ -302,7 +302,7 @@ def symbolic_constraint_verifier_node(state: AgentOperationalState) -> AgentOper
     include_confounder = ablation_mode != "no_confounder"
     iteration = int(state.get("iteration", 1))
 
-    res = evaluate_csp_constraints(state, include_confounder=include_confounder)
+    res = evaluate_csp_constraints(dict(state), include_confounder=include_confounder)
     history = list(state.get("reflexion_history", []))
     history.append({
         "iteration": iteration,
@@ -320,22 +320,25 @@ def symbolic_constraint_verifier_node(state: AgentOperationalState) -> AgentOper
     full_audit = (
         res
         if include_confounder
-        else evaluate_csp_constraints(state, include_confounder=True)
+        else evaluate_csp_constraints(dict(state), include_confounder=True)
     )
 
-    return {
-        **state,
-        "csp_satisfied": res["csp_satisfied"],
-        "violated_constraints": res["violated_constraints"],
-        "symbolic_error_trace": res["symbolic_error_trace"],
-        "all_error_traces": all_errors,
-        "reflexion_history": history,
-        "pre_failsafe_decision": dict(state.get("candidate_decision", {})),
-        "pre_failsafe_violations": dict(full_audit["violated_constraints"]),
-        "post_hoc_audit": full_audit,
-        "iteration": iteration + 1,
-        "execution_trace": trace,
-    }
+    return cast(
+        AgentOperationalState,
+        {
+            **state,
+            "csp_satisfied": res["csp_satisfied"],
+            "violated_constraints": res["violated_constraints"],
+            "symbolic_error_trace": res["symbolic_error_trace"],
+            "all_error_traces": all_errors,
+            "reflexion_history": history,
+            "pre_failsafe_decision": dict(state.get("candidate_decision", {})),
+            "pre_failsafe_violations": dict(full_audit["violated_constraints"]),
+            "post_hoc_audit": full_audit,
+            "iteration": iteration + 1,
+            "execution_trace": trace,
+        },
+    )
 
 
 def post_hoc_audit_node(state: AgentOperationalState) -> AgentOperationalState:
@@ -346,15 +349,18 @@ def post_hoc_audit_node(state: AgentOperationalState) -> AgentOperationalState:
     trace = list(state.get("execution_trace", []))
     trace.append("post_hoc_audit_node")
 
-    full_audit = evaluate_csp_constraints(state, include_confounder=True)
-    return {
-        **state,
-        "csp_satisfied": full_audit["csp_satisfied"],
-        "violated_constraints": full_audit["violated_constraints"],
-        "symbolic_error_trace": full_audit["symbolic_error_trace"],
-        "pre_failsafe_decision": dict(state.get("candidate_decision", {})),
-        "pre_failsafe_violations": dict(full_audit["violated_constraints"]),
-        "post_hoc_audit": full_audit,
-        "fail_safe_triggered": False,
-        "execution_trace": trace,
-    }
+    full_audit = evaluate_csp_constraints(dict(state), include_confounder=True)
+    return cast(
+        AgentOperationalState,
+        {
+            **state,
+            "csp_satisfied": full_audit["csp_satisfied"],
+            "violated_constraints": full_audit["violated_constraints"],
+            "symbolic_error_trace": full_audit["symbolic_error_trace"],
+            "pre_failsafe_decision": dict(state.get("candidate_decision", {})),
+            "pre_failsafe_violations": dict(full_audit["violated_constraints"]),
+            "post_hoc_audit": full_audit,
+            "fail_safe_triggered": False,
+            "execution_trace": trace,
+        },
+    )

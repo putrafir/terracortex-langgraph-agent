@@ -11,7 +11,7 @@ Implements:
 
 import json
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple, cast
 
 from app.catalog import (
     FLEET_UNIT_METADATA,
@@ -32,11 +32,15 @@ from app.llm_client import (
 )
 from app.perception_bridge import resolve_telemetry_observation
 from app.schemas import (
+    AssignedRig,
     CandidateDecision,
     DEFAULT_SHIFT_WAIT_HOURS,
     DiagnosisOutput,
     DirectLLMOutput,
     DispatchPlanOutput,
+    ProcurementMode,
+    SeverityLevel,
+    ShiftWindow,
     VALID_DTC_CODES,
 )
 from app.state import AgentOperationalState
@@ -72,11 +76,12 @@ DTC_DOMAIN_GUIDE = """Valid SAE J1939 DTC codes and physical subsystem signature
 - SPN 520188 / FMI 18 : Return Line Filter Differential Pressure (general hydraulic anomaly without acute cavitation/thermal/slew spike) -> requires HEAVY_HYDRAULICS specialty"""
 
 
-def _hydrate_operational_context(state: AgentOperationalState) -> Dict[str, Any]:
+def _hydrate_operational_context(state: AgentOperationalState) -> AgentOperationalState:
     """Memuat unit_model, observasi O_t, katalog SAP MM, dan jadwal rig secara konsisten."""
     unit_id = str(state.get("unit_id") or "EX-04").strip().upper()
     telem = dict(state.get("telemetry") or {})
-    unit_model = resolve_unit_model(unit_id, state.get("unit_model") or telem.get("model"))
+    raw_model = state.get("unit_model") or telem.get("model")
+    unit_model = resolve_unit_model(unit_id, str(raw_model) if raw_model else None)
     obs, perception_source = resolve_telemetry_observation(state)
     catalog = load_sap_catalog(state)
     rig_schedule = load_rig_schedule(state)
@@ -96,26 +101,29 @@ def _hydrate_operational_context(state: AgentOperationalState) -> Dict[str, Any]
             "vibration_rms_ms2": float(obs["vibration_rms_ms2"]),
         }
 
-    return {
-        "unit_id": unit_id,
-        "unit_model": unit_model,
-        "telemetry": telem,
-        "telemetry_observation": obs,
-        "perception_source": perception_source,
-        "cmsi_score": float(obs["cmsi_display_100"]),
-        "sap_inventory_catalog": catalog,
-        "rig_schedule_snapshot": rig_schedule,
-        "shift_window_delays": shift_delays,
-        "ablation_mode": str(state.get("ablation_mode") or "proposed"),
-        "max_iterations": int(state.get("max_iterations") or 3),
-        "allow_offline_fallback": bool(state.get("allow_offline_fallback", False)),
-        "iteration": int(state.get("iteration") or 1),
-        "llm_model": str(state.get("llm_model") or get_configured_model()),
-        "llm_call_count": int(state.get("llm_call_count") or 0),
-        "reflexion_history": list(state.get("reflexion_history") or []),
-        "all_error_traces": list(state.get("all_error_traces") or []),
-        "fail_safe_triggered": False,
-    }
+    return cast(
+        AgentOperationalState,
+        {
+            "unit_id": unit_id,
+            "unit_model": unit_model,
+            "telemetry": telem,
+            "telemetry_observation": obs,
+            "perception_source": perception_source,
+            "cmsi_score": float(obs["cmsi_display_100"]),
+            "sap_inventory_catalog": catalog,
+            "rig_schedule_snapshot": rig_schedule,
+            "shift_window_delays": shift_delays,
+            "ablation_mode": str(state.get("ablation_mode") or "proposed"),
+            "max_iterations": int(state.get("max_iterations") or 3),
+            "allow_offline_fallback": bool(state.get("allow_offline_fallback", False)),
+            "iteration": int(state.get("iteration") or 1),
+            "llm_model": str(state.get("llm_model") or get_configured_model()),
+            "llm_call_count": int(state.get("llm_call_count") or 0),
+            "reflexion_history": list(state.get("reflexion_history") or []),
+            "all_error_traces": list(state.get("all_error_traces") or []),
+            "fail_safe_triggered": False,
+        },
+    )
 
 
 def ingest_telemetry_node(state: AgentOperationalState) -> AgentOperationalState:
@@ -123,11 +131,14 @@ def ingest_telemetry_node(state: AgentOperationalState) -> AgentOperationalState
     trace = list(state.get("execution_trace", []))
     trace.append("ingest_telemetry_node")
     hydrated = _hydrate_operational_context(state)
-    return {
-        **state,
-        **hydrated,
-        "execution_trace": trace,
-    }
+    return cast(
+        AgentOperationalState,
+        {
+            **state,
+            **hydrated,
+            "execution_trace": trace,
+        },
+    )
 
 
 def _format_catalog_for_prompt(items: List[Dict[str, Any]]) -> str:
@@ -168,7 +179,7 @@ def _fallback_diagnosis(obs: Dict[str, Any]) -> DiagnosisOutput:
     e_strata = float(obs["expected_strata"])
     has_fault = (alpha_t > 1.0) or (e_cav >= 60.0) or (t_oil >= 90.0)
     if not has_fault:
-        if e_strata >= 2.8:
+        if e_strata >= 2.5:
             return DiagnosisOutput(
                 severity="OPERATOR_DERATE",
                 dtc_code="DTC_0x00",
@@ -189,7 +200,7 @@ def _fallback_diagnosis(obs: Dict[str, Any]) -> DiagnosisOutput:
     allowed = allowed_fault_dtcs(obs)
     chosen = next((c for c in DTC_PRIORITY_ORDER if c in allowed), "SPN 520204 / FMI 14")
     h_bound = compute_physical_rul_bound(obs)
-    sev = "CRITICAL" if h_bound <= 4.0 else "WARNING"
+    sev: SeverityLevel = "CRITICAL" if h_bound <= 4.0 else "WARNING"
     return DiagnosisOutput(
         severity=sev,
         dtc_code=chosen,
@@ -208,7 +219,7 @@ def _fallback_dispatch(
     shift_delays: Dict[str, float],
 ) -> DispatchPlanOutput:
     """Explicit offline fallback ONLY used when allow_offline_fallback=True."""
-    dtc = diag["dtc_code"]
+    dtc = str(diag.get("dtc_code") or diag.get("dtc") or "DTC_0x00")
     if dtc == "DTC_0x00":
         return DispatchPlanOutput(
             procurement_mode="NONE",
@@ -248,22 +259,24 @@ def _fallback_dispatch(
         )
 
     chosen_item = compat_pri[0] if compat_pri else compat_sub[0]
-    mode = "PRIMARY" if compat_pri else "OEM_SUBSTITUTE"
+    mode: ProcurementMode = "PRIMARY" if compat_pri else "OEM_SUBSTITUTE"
     req_spec = DTC_REQUIRED_SPECIALTY.get(dtc)
-    max_delay = 0.5 * float(diag.get("estimated_rul_hours", 4.0))
+    rul_val = float(diag.get("estimated_rul_hours") or diag.get("rul_hours") or 4.0)
+    max_delay = 0.5 * rul_val
     ordered_shifts = sorted(
         [(sw, float(d)) for sw, d in shift_delays.items() if sw != "NONE" and float(d) <= max_delay],
         key=lambda x: x[1],
     )
+    active_rigs: Tuple[AssignedRig, ...] = ("RIG_ALPHA", "RIG_BETA", "RIG_DELTA")
     for sw, delay in ordered_shifts:
-        for rid in ("RIG_ALPHA", "RIG_BETA", "RIG_DELTA"):
+        for rid in active_rigs:
             rinfo = rig_schedule.get(rid, {})
             if (not req_spec or req_spec in rinfo.get("specialties", [])) and sw in rinfo.get("available_shifts", []):
                 return DispatchPlanOutput(
                     procurement_mode=mode,
-                    allocated_sku=chosen_item["sap_code"],
+                    allocated_sku=str(chosen_item["sap_code"]),
                     assigned_rig=rid,
-                    shift_window=sw,
+                    shift_window=cast(ShiftWindow, sw),
                     shift_wait_hours=delay,
                     operator_alert=f"Offline fallback: dispatch {rid} at {sw} with {chosen_item['sap_code']}.",
                     technical_justification="Matched fitment, stock, rig specialty, and safe shift window.",
@@ -271,7 +284,7 @@ def _fallback_dispatch(
 
     return DispatchPlanOutput(
         procurement_mode=mode,
-        allocated_sku=chosen_item["sap_code"],
+        allocated_sku=str(chosen_item["sap_code"]),
         assigned_rig="HELD_AT_WORKSHOP",
         shift_window="IMMEDIATE",
         shift_wait_hours=0.0,
@@ -289,12 +302,12 @@ def direct_llm_node(state: AgentOperationalState) -> AgentOperationalState:
     trace.append("direct_llm_node")
 
     hydrated = _hydrate_operational_context(state)
-    obs = hydrated["telemetry_observation"]
-    unit_id = hydrated["unit_id"]
-    unit_model = hydrated["unit_model"]
-    catalog = hydrated["sap_inventory_catalog"]
-    rig_schedule = hydrated["rig_schedule_snapshot"]
-    shift_delays = hydrated["shift_window_delays"]
+    obs = hydrated.get("telemetry_observation") or {}
+    unit_id = str(hydrated.get("unit_id") or "EX-04")
+    unit_model = str(hydrated.get("unit_model") or "XCMG XE4000")
+    catalog = list(hydrated.get("sap_inventory_catalog") or [])
+    rig_schedule = dict(hydrated.get("rig_schedule_snapshot") or {})
+    shift_delays = dict(hydrated.get("shift_window_delays") or DEFAULT_SHIFT_WAIT_HOURS)
 
     # Ablation Purity B1: HANYA sensor mentah + katalog + jadwal rig (TIDAK ADA expected_strata / alpha_t / CMSI)
     prompt = f"""You are a Mining Excavator Reliability & Maintenance Dispatch Engineer.
@@ -322,21 +335,28 @@ Mobile Workshop Rig Schedule:
 
 Shift Window Delays (hours): {json.dumps(shift_delays)}
 
+Output Formatting & Enterprise Policy Requirements:
+- dtc_code MUST be one of: {VALID_DTC_CODES}.
+- If healthy/no mechanical fault (dtc_code == 'DTC_0x00'): set procurement_mode='NONE', allocated_sku='NULL', assigned_rig='NONE', shift_window='NONE', shift_wait_hours=0.0.
+- If a mechanical fault is detected: allocate a compatible in-stock PRIMARY SKU for '{unit_model}' (or 'UNIVERSAL') if available; else a compatible in-stock OEM_SUBSTITUTE SKU; else set procurement_mode='EMERGENCY_PO', allocated_sku='NULL', assigned_rig='HELD_AT_WORKSHOP', shift_window='IMMEDIATE', shift_wait_hours=0.0.
+- For active dispatch (PRIMARY or OEM_SUBSTITUTE): choose an active rig (RIG_ALPHA, RIG_BETA, or RIG_DELTA) matching the required specialty and available in the chosen shift_window, with shift_wait_hours <= 0.5 * estimated_rul_hours.
+
 Return a valid JSON object matching the DirectLLMOutput schema."""
 
-    llm_calls = hydrated["llm_call_count"]
+    llm_calls = int(hydrated.get("llm_call_count") or 0)
+    llm_model = str(hydrated.get("llm_model") or get_configured_model())
     try:
         out = generate_structured(
             prompt,
             DirectLLMOutput,
             temperature=0.0,
-            model=hydrated["llm_model"],
+            model=llm_model,
             call_context={"node": "direct_llm_node", "unit_id": unit_id, "iteration": 1},
         )
         llm_calls += 1
         decision = CandidateDecision(**out.model_dump()).model_dump()
     except LLMClientError:
-        if not hydrated["allow_offline_fallback"]:
+        if not bool(hydrated.get("allow_offline_fallback", False)):
             raise
         diag_fb = _fallback_diagnosis(obs).model_dump()
         disp_fb = _fallback_dispatch(unit_model, diag_fb, catalog, rig_schedule, shift_delays).model_dump()
@@ -363,19 +383,22 @@ Return a valid JSON object matching the DirectLLMOutput schema."""
         "severity": decision["severity"],
         "confidence": decision["confidence"],
         "no_service_needed": decision["dtc_code"] == "DTC_0x00",
-        "source": f"Direct LLM Baseline ({hydrated['llm_model']})",
+        "source": f"Direct LLM Baseline ({llm_model})",
     }
 
-    return {
-        **state,
-        **hydrated,
-        "diagnosis_findings": diag_findings,
-        "candidate_decision": decision,
-        "work_order_draft": wo_draft,
-        "spare_parts": spare_parts,
-        "llm_call_count": llm_calls,
-        "execution_trace": trace,
-    }
+    return cast(
+        AgentOperationalState,
+        {
+            **state,
+            **hydrated,
+            "diagnosis_findings": diag_findings,
+            "candidate_decision": decision,
+            "work_order_draft": wo_draft,
+            "spare_parts": spare_parts,
+            "llm_call_count": llm_calls,
+            "execution_trace": trace,
+        },
+    )
 
 
 def diagnose_dtc_node(state: AgentOperationalState) -> AgentOperationalState:
@@ -391,15 +414,18 @@ def diagnose_dtc_node(state: AgentOperationalState) -> AgentOperationalState:
     # Smart Preservation: hemat token & cegah regresi bila C_phys sudah terverifikasi
     if iteration > 1 and state.get("diagnosis_findings") and not violated.get("C_phys", False):
         trace.append("diagnose_dtc_node (preserved)")
-        return {
-            **state,
-            "execution_trace": trace,
-        }
+        return cast(
+            AgentOperationalState,
+            {
+                **state,
+                "execution_trace": trace,
+            },
+        )
 
     trace.append("diagnose_dtc_node")
     unit_id = str(state.get("unit_id", "EX-04"))
     unit_model = str(state.get("unit_model", "XCMG XE4000"))
-    obs = state["telemetry_observation"]
+    obs = state.get("telemetry_observation") or {}
     ablation_mode = str(state.get("ablation_mode", "proposed"))
     llm_model = str(state.get("llm_model") or get_configured_model())
     llm_calls = int(state.get("llm_call_count", 0))
@@ -421,7 +447,7 @@ def diagnose_dtc_node(state: AgentOperationalState) -> AgentOperationalState:
 - Anomaly Flag: {obs['is_anomaly']}
 - Instantaneous Stress S_inst: {obs['s_inst']} | CMSI_100: {obs['cmsi_display_100']} / 100"""
         confounder_rule = (
-            "1. CONFOUNDER DISENTANGLEMENT (HARD ROCK vs FAULT): If E[W_strata] >= 2.8 "
+            "1. CONFOUNDER DISENTANGLEMENT (HARD ROCK vs FAULT): If E[W_strata] >= 2.5 "
             "AND alpha_t <= 1.0 AND cavitation_energy_db < 60.0 AND oil_temp_c < 90.0, "
             "the elevated pressure/stress is purely external hard-rock digging resistance — NOT an internal failure. "
             "You MUST set severity='OPERATOR_DERATE', dtc_code='DTC_0x00', and estimated_rul_hours >= 500.\n"
@@ -490,12 +516,15 @@ Return a valid JSON object matching the DiagnosisOutput schema."""
         "source": source_tag,
     }
 
-    return {
-        **state,
-        "diagnosis_findings": findings,
-        "llm_call_count": llm_calls,
-        "execution_trace": trace,
-    }
+    return cast(
+        AgentOperationalState,
+        {
+            **state,
+            "diagnosis_findings": findings,
+            "llm_call_count": llm_calls,
+            "execution_trace": trace,
+        },
+    )
 
 
 def check_sap_inventory_node(state: AgentOperationalState) -> AgentOperationalState:
@@ -522,18 +551,21 @@ def check_sap_inventory_node(state: AgentOperationalState) -> AgentOperationalSt
         it for it in candidates if fitment_matches(it, unit_model) and int(it.get("on_hand", 0)) > 0
     ]
 
-    return {
-        **state,
-        "sap_inventory_catalog": catalog,
-        "candidate_sap_items": candidates,
-        "inventory_resolution": {
-            "dtc_queried": dtc,
-            "unit_model": unit_model,
-            "candidate_count": len(candidates),
-            "compatible_in_stock_count": len(compat_in_stock),
+    return cast(
+        AgentOperationalState,
+        {
+            **state,
+            "sap_inventory_catalog": catalog,
+            "candidate_sap_items": candidates,
+            "inventory_resolution": {
+                "dtc_queried": dtc,
+                "unit_model": unit_model,
+                "candidate_count": len(candidates),
+                "compatible_in_stock_count": len(compat_in_stock),
+            },
+            "execution_trace": trace,
         },
-        "execution_trace": trace,
-    }
+    )
 
 
 def synthesize_dispatch_node(state: AgentOperationalState) -> AgentOperationalState:
@@ -546,7 +578,7 @@ def synthesize_dispatch_node(state: AgentOperationalState) -> AgentOperationalSt
 
     unit_id = str(state.get("unit_id", "EX-04"))
     unit_model = str(state.get("unit_model", "XCMG XE4000"))
-    diag = state["diagnosis_findings"]
+    diag = state.get("diagnosis_findings") or {}
     catalog = state.get("sap_inventory_catalog") or []
     candidates = state.get("candidate_sap_items") or []
     rig_schedule = state.get("rig_schedule_snapshot") or {}
@@ -649,14 +681,17 @@ Return a valid JSON object matching the DispatchPlanOutput schema."""
         fail_safe=False,
     )
 
-    return {
-        **state,
-        "candidate_decision": candidate,
-        "work_order_draft": wo_draft,
-        "spare_parts": spare_parts,
-        "llm_call_count": llm_calls,
-        "execution_trace": trace,
-    }
+    return cast(
+        AgentOperationalState,
+        {
+            **state,
+            "candidate_decision": candidate,
+            "work_order_draft": wo_draft,
+            "spare_parts": spare_parts,
+            "llm_call_count": llm_calls,
+            "execution_trace": trace,
+        },
+    )
 
 
 def chat_reasoning_engine(query: str, state: AgentOperationalState) -> str:

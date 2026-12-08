@@ -6,7 +6,7 @@ CVR_pre-fs dan FSTR), lalu menyusun keputusan aman deterministik yang memenuhi C
 dan C_sched sehingga CVR_post-fs = 0%.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from app.schemas import DEFAULT_SHIFT_WAIT_HOURS, SHIFT_WINDOW_LABELS
 from app.state import AgentOperationalState
@@ -192,7 +192,7 @@ def deterministic_failsafe_node(state: AgentOperationalState) -> AgentOperationa
     trace = list(state.get("execution_trace", []))
     trace.append("deterministic_failsafe_node")
 
-    obs = state["telemetry_observation"]
+    obs = state.get("telemetry_observation") or {}
     unit_id = str(state.get("unit_id", "EX-04"))
     unit_model = str(state.get("unit_model", "XCMG XE4000"))
     catalog: List[Dict[str, Any]] = state.get("sap_inventory_catalog", [])
@@ -310,25 +310,28 @@ def deterministic_failsafe_node(state: AgentOperationalState) -> AgentOperationa
         rig_schedule=rig_schedule,
         fail_safe=True,
     )
-    updated_state = {
-        **state,
-        "candidate_decision": safe_decision,
-        "diagnosis_findings": {
-            "component": safe_decision["component"],
-            "diagnosis": safe_decision["diagnosis_summary"],
-            "dtc": safe_decision["dtc_code"],
-            "rul_hours": safe_decision["estimated_rul_hours"],
-            "severity": safe_decision["severity"],
-            "confidence": safe_decision["confidence"],
-            "no_service_needed": safe_decision["dtc_code"] == "DTC_0x00",
-            "source": "Deterministic CSP Fail-Safe Protocol",
+    updated_state = cast(
+        AgentOperationalState,
+        {
+            **state,
+            "candidate_decision": safe_decision,
+            "diagnosis_findings": {
+                "component": safe_decision["component"],
+                "diagnosis": safe_decision["diagnosis_summary"],
+                "dtc": safe_decision["dtc_code"],
+                "rul_hours": safe_decision["estimated_rul_hours"],
+                "severity": safe_decision["severity"],
+                "confidence": safe_decision["confidence"],
+                "no_service_needed": safe_decision["dtc_code"] == "DTC_0x00",
+                "source": "Deterministic CSP Fail-Safe Protocol",
+            },
+            "spare_parts": spare_parts,
+            "work_order_draft": wo_draft,
+            "fail_safe_triggered": True,
+            "execution_trace": trace,
         },
-        "spare_parts": spare_parts,
-        "work_order_draft": wo_draft,
-        "fail_safe_triggered": True,
-        "execution_trace": trace,
-    }
-    post_audit = evaluate_csp_constraints(updated_state, include_confounder=True)
+    )
+    post_audit = evaluate_csp_constraints(dict(updated_state), include_confounder=True)
     updated_state["csp_satisfied"] = post_audit["csp_satisfied"]
     updated_state["violated_constraints"] = post_audit["violated_constraints"]
     updated_state["symbolic_error_trace"] = post_audit["symbolic_error_trace"]

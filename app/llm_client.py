@@ -10,6 +10,8 @@ llm_client.py — Clean Google GenAI SDK Client Wrapper for TerraCortex Neuro-Sy
 import json
 import logging
 import os
+import re
+import threading
 import time
 from typing import Any, Callable, Dict, Optional, Type, TypeVar
 
@@ -26,6 +28,40 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 _GENAI_CLIENT: Any = None
 _MOCK_LLM_HANDLER: Optional[Callable[[str, Optional[Type[BaseModel]], Dict[str, Any]], Any]] = None
+_RPM_LOCK = threading.Lock()
+_LAST_REQUEST_TS: float = 0.0
+_RPM_LIMIT: float = float(os.environ.get("GEMINI_RPM_LIMIT", "0") or "0")
+
+
+def set_rpm_limit(rpm: float) -> None:
+    """Configure a thread-safe client-side requests-per-minute ceiling (0 = disabled)."""
+    global _RPM_LIMIT
+    _RPM_LIMIT = max(0.0, float(rpm))
+
+
+def _wait_for_rate_limit() -> None:
+    global _LAST_REQUEST_TS
+    if _RPM_LIMIT <= 0.0:
+        return
+    min_interval = 60.0 / _RPM_LIMIT
+    with _RPM_LOCK:
+        now = time.monotonic()
+        wait = (_LAST_REQUEST_TS + min_interval) - now
+        if wait > 0.0:
+            time.sleep(wait)
+        _LAST_REQUEST_TS = time.monotonic()
+
+
+def _parse_retry_delay_seconds(exc: Exception, attempt: int) -> float:
+    """Extracts server-requested retry delay from Gemini 429 errors if present."""
+    msg = str(exc)
+    m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, flags=re.IGNORECASE)
+    if m:
+        return min(65.0, float(m.group(1)) + 2.0)
+    m2 = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", msg, flags=re.IGNORECASE)
+    if m2:
+        return min(65.0, float(m2.group(1)) + 2.0)
+    return float(min(30, 2 ** (attempt - 1)))
 
 
 class LLMClientError(RuntimeError):
@@ -91,7 +127,7 @@ def generate_structured(
     *,
     temperature: float = 0.0,
     model: Optional[str] = None,
-    max_retries: int = 3,
+    max_retries: int = 5,
     call_context: Optional[Dict[str, Any]] = None,
 ) -> T:
     """
@@ -118,6 +154,7 @@ def generate_structured(
 
     for attempt in range(1, max_retries + 1):
         try:
+            _wait_for_rate_limit()
             resp = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
@@ -143,12 +180,12 @@ def generate_structured(
         except Exception as exc:
             last_exc = exc
             if attempt < max_retries and _is_retryable_error(exc):
-                backoff_s = float(2 ** (attempt - 1))
+                backoff_s = _parse_retry_delay_seconds(exc, attempt)
                 logger.warning(
                     "Gemini transient error on attempt %d/%d (%s). Retrying in %.1fs...",
                     attempt,
                     max_retries,
-                    exc,
+                    type(exc).__name__,
                     backoff_s,
                 )
                 time.sleep(backoff_s)
@@ -180,6 +217,7 @@ def generate_text(
 
     for attempt in range(1, max_retries + 1):
         try:
+            _wait_for_rate_limit()
             resp = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
