@@ -7,7 +7,10 @@ Exposes REST endpoints on port 8000 for Next.js frontend and scientific evaluati
 100% backward-compatible with CopilotAgentModal while exposing full Neuro-Symbolic CSP telemetry.
 """
 
+import json
+import logging
 import os
+import urllib.request
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -17,6 +20,8 @@ from pydantic import BaseModel, Field
 from app.graph import ask_copilot_agent, run_diagnostics_pipeline
 from app.llm_client import get_configured_model
 from app.schemas import AblationMode
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="TerraCortex Neuro-Symbolic LangGraph Operations Engine",
@@ -74,6 +79,50 @@ def healthcheck():
     }
 
 
+def _persist_verification_trace(state: Dict[str, Any]) -> bool:
+    """
+    Best-effort persistence of Neuro-Symbolic CSP audit log to Supabase
+    `agent_verification_traces` when SUPABASE_URL & SUPABASE_ANON_KEY are configured.
+    """
+    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("SUPABASE_ANON_KEY", "").strip()
+    if not url or not key:
+        return False
+
+    payload = {
+        "unit_id": state.get("unit_id", "EX-04"),
+        "unit_model": state.get("unit_model", "XCMG XE4000"),
+        "ablation_mode": state.get("ablation_mode", "proposed"),
+        "perception_source": state.get("perception_source", "legacy_scalar_adapter"),
+        "telemetry_observation": state.get("telemetry_observation") or {},
+        "candidate_decision": state.get("candidate_decision") or {},
+        "csp_satisfied": bool(state.get("csp_satisfied", False)),
+        "violated_constraints": state.get("violated_constraints") or {},
+        "reflexion_history": state.get("reflexion_history") or [],
+        "fail_safe_triggered": bool(state.get("fail_safe_triggered", False)),
+        "llm_model": state.get("llm_model", ""),
+        "llm_call_count": int(state.get("llm_call_count", 0)),
+        "latency_ms": float(state.get("latency_ms", 0.0)),
+    }
+    req = urllib.request.Request(
+        f"{url}/rest/v1/agent_verification_traces",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "apikey": key,
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0):
+            return True
+    except Exception as exc:
+        logger.warning("Skipping agent_verification_traces persistence: %s", exc)
+        return False
+
+
 @app.post("/api/agent/diagnose")
 def diagnose_excavator(req: DiagnoseRequest):
     try:
@@ -88,6 +137,7 @@ def diagnose_excavator(req: DiagnoseRequest):
             max_iterations=req.max_iterations,
             allow_offline_fallback=req.allow_offline_fallback,
         )
+        trace_persisted = _persist_verification_trace(dict(state))
         return {
             # Legacy keys (100% backward-compatible with CopilotAgentModal.tsx)
             "success": True,
@@ -98,7 +148,7 @@ def diagnose_excavator(req: DiagnoseRequest):
             "work_order": state.get("work_order_draft"),
             "spare_parts": state.get("spare_parts"),
             "execution_trace": state.get("execution_trace"),
-            # Neuro-Symbolic CSP & Observability fields (Phase 2)
+            # Neuro-Symbolic CSP & Observability fields (Phase 2 & 4)
             "unit_model": state.get("unit_model"),
             "perception_source": state.get("perception_source"),
             "telemetry_observation": state.get("telemetry_observation"),
@@ -116,6 +166,7 @@ def diagnose_excavator(req: DiagnoseRequest):
             "llm_model": state.get("llm_model"),
             "llm_call_count": state.get("llm_call_count", 0),
             "latency_ms": state.get("latency_ms", 0.0),
+            "trace_persisted": trace_persisted,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

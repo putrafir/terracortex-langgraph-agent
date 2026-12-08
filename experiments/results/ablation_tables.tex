@@ -8,13 +8,13 @@
 \hline
 \textbf{Metode} & \textbf{CDA (\%)} & \textbf{FDR (\%)} & \textbf{$\mathrm{CVR}_{\text{pre}}$ (\%)} & \textbf{$\mathrm{CVR}_{\text{post}}$ (\%)} & \textbf{FSTR (\%)} & \textbf{Pass@1 (\%)} & \textbf{Pass@3 (\%)} & \textbf{$\bar{K}$ / Lat (s)} \\
 \hline
-\textit{Baseline 1 (Direct LLM)} & 25.0 & 0.0 & 80.0 & 80.0 & 0.0 & 20.0 & 20.0 & 1.00 / 6.78 \\
+\textit{Baseline 1 (Direct LLM)} & 29.6 & 0.0 & 80.0 & 80.0 & 0.0 & 20.0 & 20.0 & 1.00 / 5.58 \\
 \hline
-\textit{Baseline 2 (Linear DAG)} & 100.0 & 0.0 & 6.7 & 6.7 & 0.0 & 93.3 & 93.3 & 1.00 / 11.13 \\
+\textit{Baseline 2 (Linear DAG)} & 100.0 & 0.0 & 7.3 & 7.3 & 0.0 & 92.7 & 92.7 & 1.00 / 9.29 \\
 \hline
-\textit{Baseline 3 (No Confounder)} & 91.7 & 0.0 & 46.7 & 46.7 & 0.0 & 53.3 & 53.3 & 1.13 / 12.06 \\
+\textit{Baseline 3 (No Confounder)} & 97.7 & 0.0 & 42.6 & 42.6 & 0.0 & 57.4 & 57.4 & 1.06 / 10.09 \\
 \hline
-\textbf{\textit{Proposed (Neuro-Symbolic CSP)}} & 100.0 & 0.0 & 0.0 & 0.0 & 0.0 & 100.0 & 100.0 & 1.00 / 13.54 \\
+\textbf{\textit{Proposed (Neuro-Symbolic CSP)}} & 100.0 & 0.0 & 0.0 & 0.0 & 0.0 & 94.4 & 100.0 & 1.06 / 10.74 \\
 \hline
 \end{tabular}
 \end{table}
@@ -29,23 +29,23 @@
 \hline
 \textbf{Perbandingan Pasangan} & \textbf{Metrik} & \textbf{Menang Proposed ($b$)} & \textbf{Menang Baseline ($c$)} & \textbf{$p$-value} \\
 \hline
-proposed\_vs\_direct\_llm & pass3\_strict & 12 & 0 & 0.000488 \\
+proposed\_vs\_direct\_llm & pass3\_strict & 42 & 0 & 0.000000 \\
 \hline
-proposed\_vs\_direct\_llm & pass3\_csp & 12 & 0 & 0.000488 \\
+proposed\_vs\_direct\_llm & pass3\_csp & 43 & 0 & 0.000000 \\
 \hline
-proposed\_vs\_direct\_llm & csp\_pre\_ok & 12 & 0 & 0.000488 \\
+proposed\_vs\_direct\_llm & csp\_pre\_ok & 43 & 0 & 0.000000 \\
 \hline
-proposed\_vs\_linear\_no\_verifier & pass3\_strict & 1 & 0 & 1.000000 \\
+proposed\_vs\_linear\_no\_verifier & pass3\_strict & 4 & 0 & 0.125000 \\
 \hline
-proposed\_vs\_linear\_no\_verifier & pass3\_csp & 1 & 0 & 1.000000 \\
+proposed\_vs\_linear\_no\_verifier & pass3\_csp & 4 & 0 & 0.125000 \\
 \hline
-proposed\_vs\_linear\_no\_verifier & csp\_pre\_ok & 1 & 0 & 1.000000 \\
+proposed\_vs\_linear\_no\_verifier & csp\_pre\_ok & 4 & 0 & 0.125000 \\
 \hline
-proposed\_vs\_no\_confounder & pass3\_strict & 7 & 0 & 0.015625 \\
+proposed\_vs\_no\_confounder & pass3\_strict & 23 & 1 & 0.000003 \\
 \hline
-proposed\_vs\_no\_confounder & pass3\_csp & 7 & 0 & 0.015625 \\
+proposed\_vs\_no\_confounder & pass3\_csp & 23 & 0 & 0.000000 \\
 \hline
-proposed\_vs\_no\_confounder & csp\_pre\_ok & 7 & 0 & 0.015625 \\
+proposed\_vs\_no\_confounder & csp\_pre\_ok & 23 & 0 & 0.000000 \\
 \hline
 \end{tabular}
 \end{table}

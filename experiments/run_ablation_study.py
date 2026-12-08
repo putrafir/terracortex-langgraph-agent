@@ -32,7 +32,7 @@ if str(AGENT_ROOT) not in sys.path:
     sys.path.insert(0, str(AGENT_ROOT))
 
 from app.graph import run_diagnostics_pipeline
-from app.llm_client import get_configured_model, set_rpm_limit
+from app.llm_client import DailyQuotaExhaustedError, get_configured_model, set_rpm_limit
 
 ALL_ABLATION_MODES: List[str] = [
     "direct_llm",
@@ -158,6 +158,8 @@ def _execute_single_scenario(
             "execution_trace": list(state.get("execution_trace") or []),
             "error": None,
         }
+    except DailyQuotaExhaustedError:
+        raise
     except Exception as exc:
         return {
             "scenario_id": sid,
@@ -183,6 +185,7 @@ def run_ablation_study(
     resume: bool = True,
     request_spacing_s: float = 0.05,
     rpm_limit: float = 0.0,
+    paired: bool = True,
 ) -> Dict[str, Path]:
     selected_modes = modes or list(ALL_ABLATION_MODES)
     model_name = get_configured_model(llm_model)
@@ -191,20 +194,71 @@ def run_ablation_study(
     scenarios = load_stratified_scenarios(benchmark_path, limit=limit)
     results_dir.mkdir(parents=True, exist_ok=True)
 
-    output_files: Dict[str, Path] = {}
-    print("=" * 78)
-    print(f"  TERRACORTEX ABLATION RUNNER | N={len(scenarios)} | modes={selected_modes}")
-    print(f"  Model={model_name} | workers={effective_workers} | rpm_limit={rpm_limit} | K_max={max_iterations} | resume={resume}")
-    print("=" * 78)
-
-    for mode in selected_modes:
-        jsonl_path = results_dir / f"{mode}.jsonl"
-        output_files[mode] = jsonl_path
-
+    output_files: Dict[str, Path] = {m: results_dir / f"{m}.jsonl" for m in selected_modes}
+    for mode, jsonl_path in output_files.items():
         if not resume and jsonl_path.exists():
             jsonl_path.unlink()
 
-        done_ids = load_completed_ids(jsonl_path) if resume else set()
+    done_by_mode: Dict[str, Set[str]] = {
+        m: (load_completed_ids(output_files[m]) if resume else set())
+        for m in selected_modes
+    }
+
+    print("=" * 78)
+    print(f"  TERRACORTEX ABLATION RUNNER | N={len(scenarios)} | modes={selected_modes}")
+    print(
+        f"  Model={model_name} | workers={effective_workers} | rpm_limit={rpm_limit} "
+        f"| K_max={max_iterations} | paired={paired and effective_workers == 1} | resume={resume}"
+    )
+    for m in selected_modes:
+        rem_m = sum(1 for sc in scenarios if sc["scenario_id"] not in done_by_mode[m])
+        print(f"  [{m:<18}] already_done={len(done_by_mode[m]):>3} | pending={rem_m:>3}")
+    print("=" * 78)
+
+    # Paired sequential execution (ideal untuk cicilan Free Tier: 4 mode selalu seimbang bila RPD habis)
+    if paired and effective_workers <= 1:
+        t_start = time.perf_counter()
+        ok_total = 0
+        err_total = 0
+        quota_stopped = False
+        handles = {m: open(output_files[m], "a", encoding="utf-8") for m in selected_modes}
+        try:
+            for sc_idx, sc in enumerate(scenarios, start=1):
+                sid = sc["scenario_id"]
+                did_any = False
+                for mode in selected_modes:
+                    if sid in done_by_mode[mode]:
+                        continue
+                    try:
+                        rec = _execute_single_scenario(sc, mode, max_iterations, model_name, request_spacing_s)
+                    except DailyQuotaExhaustedError as qerr:
+                        print(f"\n[STOPPED CLEANLY] Gemini daily quota (RPD) reached at {sid}/{mode}: {qerr}")
+                        print("  Progress tersimpan aman. Jalankan ulang perintah yang sama besok untuk auto-resume.")
+                        quota_stopped = True
+                        break
+                    handles[mode].write(json.dumps(rec) + "\n")
+                    handles[mode].flush()
+                    did_any = True
+                    if rec.get("error"):
+                        err_total += 1
+                    else:
+                        ok_total += 1
+                        done_by_mode[mode].add(sid)
+                if quota_stopped:
+                    break
+                if did_any and (sc_idx % 5 == 0 or sc_idx == len(scenarios)):
+                    elapsed = time.perf_counter() - t_start
+                    counts_str = ", ".join(f"{m}:{len(done_by_mode[m])}" for m in selected_modes)
+                    print(f"  [Paired {sc_idx}/{len(scenarios)}] ok={ok_total}, err={err_total}, {elapsed:.1f}s | {counts_str}")
+        finally:
+            for h in handles.values():
+                h.close()
+        print("\n[Ablation Runner] Finished" + (" (stopped cleanly on daily quota)." if quota_stopped else " all requested scenarios."))
+        return output_files
+
+    for mode in selected_modes:
+        jsonl_path = output_files[mode]
+        done_ids = done_by_mode[mode]
         pending = [sc for sc in scenarios if sc["scenario_id"] not in done_ids]
 
         print(f"\n[Mode: {mode}] total={len(scenarios)} | already_done={len(done_ids)} | pending={len(pending)}")
@@ -219,7 +273,11 @@ def run_ablation_study(
         with open(jsonl_path, "a", encoding="utf-8") as fout:
             if effective_workers <= 1:
                 for idx, sc in enumerate(pending, start=1):
-                    rec = _execute_single_scenario(sc, mode, max_iterations, model_name, request_spacing_s)
+                    try:
+                        rec = _execute_single_scenario(sc, mode, max_iterations, model_name, request_spacing_s)
+                    except DailyQuotaExhaustedError as qerr:
+                        print(f"\n[STOPPED CLEANLY] Gemini daily quota (RPD) reached at {sc['scenario_id']}/{mode}: {qerr}")
+                        return output_files
                     fout.write(json.dumps(rec) + "\n")
                     fout.flush()
                     if rec.get("error"):

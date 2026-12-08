@@ -68,6 +68,10 @@ class LLMClientError(RuntimeError):
     """Raised when Gemini structured or text generation fails after retries."""
 
 
+class DailyQuotaExhaustedError(LLMClientError):
+    """Raised when Gemini Free Tier daily request quota (RPD) is exhausted."""
+
+
 def get_configured_model(override: Optional[str] = None) -> str:
     if override and override.strip():
         return override.strip()
@@ -104,7 +108,14 @@ def _get_genai_client() -> Any:
     return _GENAI_CLIENT
 
 
+def _is_daily_quota_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return "PerDay" in msg or "RequestsPerDay" in msg or "Daily" in msg and "429" in msg
+
+
 def _is_retryable_error(exc: Exception) -> bool:
+    if _is_daily_quota_error(exc):
+        return False
     msg = str(exc).upper()
     retry_tokens = ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "RATE LIMIT")
     return any(tok in msg for tok in retry_tokens)
@@ -179,6 +190,9 @@ def generate_structured(
             return schema_cls.model_validate(json.loads(cleaned))
         except Exception as exc:
             last_exc = exc
+            if _is_daily_quota_error(exc):
+                logger.warning("Gemini daily quota (RPD) exhausted on model '%s'. Stopping cleanly.", model_name)
+                raise DailyQuotaExhaustedError(f"Daily quota exhausted ({model_name}): {exc}") from exc
             if attempt < max_retries and _is_retryable_error(exc):
                 backoff_s = _parse_retry_delay_seconds(exc, attempt)
                 logger.warning(
@@ -229,6 +243,9 @@ def generate_text(
             return text
         except Exception as exc:
             last_exc = exc
+            if _is_daily_quota_error(exc):
+                logger.warning("Gemini daily quota (RPD) exhausted on model '%s'. Stopping cleanly.", model_name)
+                raise DailyQuotaExhaustedError(f"Daily quota exhausted ({model_name}): {exc}") from exc
             if attempt < max_retries and _is_retryable_error(exc):
                 time.sleep(float(2 ** (attempt - 1)))
                 continue
