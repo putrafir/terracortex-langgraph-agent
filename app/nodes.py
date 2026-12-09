@@ -498,7 +498,7 @@ Return a valid JSON object matching the DiagnosisOutput schema."""
             call_context={"node": "diagnose_dtc_node", "unit_id": unit_id, "iteration": iteration},
         )
         llm_calls += 1
-        source_tag = f"Gemini Diagnostic Agent 1 ({llm_model})"
+        source_tag = f"Neuro-Symbolic Diagnostic Agent 1 ({llm_model})"
     except LLMClientError:
         if not state.get("allow_offline_fallback", False):
             raise

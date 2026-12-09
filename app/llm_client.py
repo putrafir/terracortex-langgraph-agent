@@ -13,6 +13,8 @@ import os
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Dict, Optional, Type, TypeVar
 
 from dotenv import load_dotenv
@@ -24,7 +26,8 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "qwen3:4b"
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
 
 _GENAI_CLIENT: Any = None
 _MOCK_LLM_HANDLER: Optional[Callable[[str, Optional[Type[BaseModel]], Dict[str, Any]], Any]] = None
@@ -75,7 +78,181 @@ class DailyQuotaExhaustedError(LLMClientError):
 def get_configured_model(override: Optional[str] = None) -> str:
     if override and override.strip():
         return override.strip()
-    return os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    return (
+        os.environ.get("LLM_MODEL", "").strip()
+        or DEFAULT_MODEL
+    )
+
+
+def get_llm_provider() -> str:
+    """Defaults to local Ollama / OpenAI-compatible provider (Qwen3-4B)."""
+    explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
+    if explicit == "gemini":
+        return "gemini"
+    return "openai_compat"
+
+
+def _is_local_ollama(base_url: str) -> bool:
+    low = base_url.lower()
+    return ("127.0.0.1:11434" in low) or ("localhost:11434" in low)
+
+
+def _ollama_native_chat(
+    prompt: str,
+    *,
+    base_url: str,
+    model_name: str,
+    temperature: float,
+    json_schema: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Calls local Ollama /api/chat with think=False and native JSON Schema grammar enforcement."""
+    root = re.sub(r"/v1/?$", "", base_url.rstrip("/"))
+    endpoint = f"{root}/api/chat"
+    system_msg = (
+        "You are a precise industrial reliability AI. Respond ONLY with a valid JSON object matching the required schema."
+        if json_schema is not None
+        else "You are TerraCortex Operations Copilot, an expert mining equipment reliability engineer."
+    )
+    body: Dict[str, Any] = {
+        "model": model_name,
+        "stream": False,
+        "think": os.environ.get("OLLAMA_THINK", "false").strip().lower() == "true",
+        "options": {"temperature": temperature, "num_ctx": 4096},
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if json_schema is not None:
+        body["format"] = json_schema
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    # Bypass any system HTTP proxy when talking to local Ollama
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=180.0) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = str(data.get("message", {}).get("content", ""))
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+    if "</think>" in content:
+        content = content.split("</think>", 1)[1]
+    content = content.strip()
+    if not content:
+        raise LLMClientError(f"Empty Ollama response from model '{model_name}'")
+    return content
+
+
+def _openai_compat_chat(
+    prompt: str,
+    *,
+    model_name: str,
+    temperature: float,
+    json_schema: Optional[Dict[str, Any]] = None,
+    max_retries: int = 5,
+) -> str:
+    """Calls any OpenAI-compatible Chat Completions API (Groq, OpenRouter, DashScope Qwen, Ollama)."""
+    base_url = os.environ.get("OPENAI_BASE_URL", DEFAULT_OLLAMA_BASE_URL).strip().rstrip("/")
+    if _is_local_ollama(base_url):
+        return _ollama_native_chat(
+            prompt,
+            base_url=base_url,
+            model_name=model_name,
+            temperature=temperature,
+            json_schema=json_schema,
+        )
+
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key and "localhost" not in base_url and "127.0.0.1" not in base_url:
+        raise LLMClientError("OPENAI_API_KEY is not set for openai_compat provider.")
+
+    endpoint = f"{base_url}/chat/completions"
+    system_msg = (
+        "You are a precise industrial reliability AI. Respond ONLY with a valid JSON object "
+        f"strictly conforming to this JSON schema:\n{json.dumps(json_schema)}"
+        if json_schema is not None
+        else "You are TerraCortex Operations Copilot, an expert mining equipment reliability engineer."
+    )
+
+    body: Dict[str, Any] = {
+        "model": model_name,
+        "temperature": temperature,
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if json_schema is not None:
+        body["response_format"] = {"type": "json_object"}
+    # Disable verbose <think> tokens on Qwen3/Groq to preserve TPM/TPD budget & latency
+    if "groq.com" in base_url and "qwen3" in model_name.lower():
+        body["reasoning_effort"] = os.environ.get("QWEN_REASONING_EFFORT", "none")
+
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "TerraCortex-Agent/2.0",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            _wait_for_rate_limit()
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                rem_tokens = resp.headers.get("x-ratelimit-remaining-tokens")
+                reset_tokens = resp.headers.get("x-ratelimit-reset-tokens")
+                data = json.loads(resp.read().decode("utf-8"))
+            # Proactive TPM guard: if remaining tokens < 2400, pause until bucket refills
+            if rem_tokens is not None:
+                try:
+                    if int(rem_tokens) < 2400 and reset_tokens:
+                        wait_s = _parse_duration_seconds(reset_tokens)
+                        if wait_s and wait_s > 0.0:
+                            time.sleep(min(62.0, wait_s + 1.0))
+                except ValueError:
+                    pass
+            content = data["choices"][0]["message"]["content"]
+            # Strip <think>...</think> blocks if model emits reasoning tags (e.g. Qwen3)
+            content = re.sub(r"<think>.*?</think>", "", str(content), flags=re.DOTALL).strip()
+            if not content:
+                raise LLMClientError(f"Empty response from model '{model_name}'")
+            return content
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            retry_after_hdr = exc.headers.get("retry-after") if exc.headers else None
+            wrapped = LLMClientError(f"HTTP {exc.code}: {err_body}")
+            last_exc = wrapped
+            if _is_daily_quota_error(wrapped):
+                raise DailyQuotaExhaustedError(f"Daily quota exhausted ({model_name}): {err_body}") from exc
+            if attempt < max_retries and (exc.code in (429, 500, 502, 503, 504)):
+                backoff_s = (
+                    min(65.0, float(retry_after_hdr) + 1.5)
+                    if retry_after_hdr and retry_after_hdr.replace(".", "", 1).isdigit()
+                    else _parse_retry_delay_seconds(wrapped, attempt)
+                )
+                logger.warning("OpenAI-compat transient HTTP %d on attempt %d/%d. Retrying in %.1fs...", exc.code, attempt, max_retries, backoff_s)
+                time.sleep(backoff_s)
+                continue
+            raise wrapped from exc
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_retries and _is_retryable_error(exc):
+                backoff_s = _parse_retry_delay_seconds(exc, attempt)
+                time.sleep(backoff_s)
+                continue
+            raise LLMClientError(f"OpenAI-compat call failed ({model_name}): {exc}") from exc
+
+    raise LLMClientError(f"OpenAI-compat call exhausted retries ({model_name}): {last_exc}")
 
 
 def set_mock_llm_handler(
@@ -110,7 +287,37 @@ def _get_genai_client() -> Any:
 
 def _is_daily_quota_error(exc: Exception) -> bool:
     msg = str(exc)
-    return "PerDay" in msg or "RequestsPerDay" in msg or "Daily" in msg and "429" in msg
+    low = msg.lower()
+    return (
+        "perday" in low
+        or "requestsperday" in low
+        or "requests per day" in low
+        or "tokens per day" in low
+        or "(rpd)" in low
+        or "(tpd)" in low
+        or ("daily" in low and "429" in low)
+    )
+
+
+def _parse_duration_seconds(text: str) -> Optional[float]:
+    """Parses Groq/Google duration strings like '45.454s', '1m12.5s', '6h39m6s'."""
+    if not text:
+        return None
+    total = 0.0
+    matched = False
+    for val, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", text.strip(), flags=re.IGNORECASE):
+        matched = True
+        v = float(val)
+        u = unit.lower()
+        if u == "ms":
+            total += v / 1000.0
+        elif u == "s":
+            total += v
+        elif u == "m":
+            total += v * 60.0
+        elif u == "h":
+            total += v * 3600.0
+    return total if matched else None
 
 
 def _is_retryable_error(exc: Exception) -> bool:
@@ -156,6 +363,18 @@ def generate_structured(
         if isinstance(raw, str):
             return schema_cls.model_validate_json(_strip_code_fences(raw))
         raise LLMClientError(f"Mock LLM handler returned unsupported type: {type(raw)}")
+
+    if get_llm_provider() == "openai_compat":
+        model_name = get_configured_model(model)
+        raw_text = _openai_compat_chat(
+            prompt,
+            model_name=model_name,
+            temperature=temperature,
+            json_schema=schema_cls.model_json_schema(),
+            max_retries=max_retries,
+        )
+        cleaned = _strip_code_fences(raw_text)
+        return schema_cls.model_validate(json.loads(cleaned))
 
     from google.genai import types
 
@@ -222,6 +441,16 @@ def generate_text(
     if _MOCK_LLM_HANDLER is not None:
         raw = _MOCK_LLM_HANDLER(prompt, None, call_context or {})
         return str(raw)
+
+    if get_llm_provider() == "openai_compat":
+        model_name = get_configured_model(model)
+        return _openai_compat_chat(
+            prompt,
+            model_name=model_name,
+            temperature=temperature,
+            json_schema=None,
+            max_retries=max_retries,
+        )
 
     from google.genai import types
 

@@ -58,14 +58,14 @@ class ChatRequest(BaseModel):
 
 @app.get("/health")
 def healthcheck():
-    gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     model_name = get_configured_model()
+    base_url = os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1")
     return {
         "status": "healthy",
         "service": "TerraCortex Neuro-Symbolic Multi-Agent CSP Engine",
         "version": "2.0.0",
         "llm_model": model_name,
-        "llm_engine": f"Gemini Structured Output ({model_name})" if gemini_key else "API Key Missing (Requires GEMINI_API_KEY)",
+        "llm_engine": f"Local Ollama Structured Output ({model_name} @ {base_url})",
         "active_graph_nodes": [
             "direct_llm",
             "ingest_telemetry",
